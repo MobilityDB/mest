@@ -254,7 +254,7 @@ mspginsert(Relation index, Datum *values, bool *isnull,
 		 */
 		values[spgKeyColumn] = extracted_values[i];
 		isnull[spgKeyColumn] = null_flags[i];
-		while (!spgdoinsert(index, &spgstate, ht_ctid, values, isnull))
+		while (!mspgdoinsert(index, &spgstate, ht_ctid, values, isnull))
 		{
 			MemoryContextReset(insertCtx);
 			initSpGistState(&spgstate, index);
