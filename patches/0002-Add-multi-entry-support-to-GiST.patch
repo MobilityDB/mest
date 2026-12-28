@@ -1,0 +1,800 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Schoemans <maxime.schoemans@enterprisedb.com>
+Date: Wed, 16 Dec 2026 19:56:10 +0100
+Subject: [PATCH 2/5] Add multi-entry support to GiST
+
+Add an optional support function, extractValue (support function 13),
+that splits each value to be indexed into entries, like GIN's function
+of the same name.  Each entry becomes an index tuple of its own, pointing
+to the same heap tuple, so the index can describe a value by its parts
+rather than by a single key that covers all of them.  For example, a
+multirange can be indexed by its ranges, so that the gaps between them
+don't make the keys wider.
+
+The signature is extractValue(value, int32 *nentries) returning an array
+of entries.  There must be at least one entry, and none can be NULL, so
+that an index entry is NULL exactly when the indexed value is, as IS
+NULL and IS NOT NULL searches assume.  Each entry goes through compress
+like any value to be indexed.
+
+The values of the other columns of the index, including INCLUDE
+columns, are copied into each entry.  An index can have only one
+multi-entry column.  Index-only scans can't return it, since the index
+doesn't store its values, so gistvalidate rejects an operator class that
+has both extractValue and fetch.
+
+Index tuples of a heap tuple that got more than one entry are marked
+with INDEX_AM_RESERVED_BIT.  Scans returning tuples one at a time keep
+the heap TIDs of marked tuples they have returned in a TidSet, and
+skip them when they find them again; other tuples cost nothing extra.
+Ordered scans return a heap tuple through its nearest entry.  Bitmap
+scans need no such bookkeeping.
+
+Several scan keys on a multi-entry column can be satisfied by different
+entries of the same value, so gistrescan marks all but one of them to be
+left to the recheck, and only that one is tested against the entries.
+When the scan is ordered by the multi-entry column, none of them is
+tested: the distance of a heap tuple is that of its nearest entry, which
+needn't satisfy any of the keys.
+
+All three build methods support multi-entry columns.  The sorted build
+adds the formed index tuples to the sort with the new
+tuplesort_putindextuple(), so that the mark survives the sort.  The
+buffering build puts all the entries of a heap tuple into the buffers
+before it empties any.  Since a heap tuple can add several index tuples
+at once, the build checks whether the tuple count went past a multiple
+of its check intervals, rather than whether it is one.
+
+gistprunepage() passes one dead item per heap TID to
+index_compute_xid_horizon_for_tuples(), which requires each heap TID to
+appear only once.
+
+The entries of a heap tuple are inserted one at a time.  If an error
+interrupts that, the entries already inserted are left behind, pointing
+to a heap tuple that never becomes visible, and VACUUM removes them like
+any dead entry.  GIN works the same way.
+---
+ src/backend/access/gist/gist.c         | 115 +++++++++++++++++++++++--
+ src/backend/access/gist/gistbuild.c    |  71 ++++++++-------
+ src/backend/access/gist/gistget.c      |  54 +++++++++++-
+ src/backend/access/gist/gistscan.c     |  36 ++++++++
+ src/backend/access/gist/gistutil.c     |  57 ++++++++++++
+ src/backend/access/gist/gistvalidate.c |  23 ++++-
+ src/include/access/gist.h              |   3 +-
+ src/include/access/gist_private.h      |  32 +++++++
+ 8 files changed, 347 insertions(+), 44 deletions(-)
+
+diff --git a/src/backend/access/gist/gist.c b/src/backend/access/gist/gist.c
+index 7b24380c978..119993ca540 100644
+--- a/src/backend/access/gist/gist.c
++++ b/src/backend/access/gist/gist.c
+@@ -39,7 +39,7 @@ static bool gistinserttuples(GISTInsertState *state, GISTInsertStack *stack,
+ static void gistfinishsplit(GISTInsertState *state, GISTInsertStack *stack,
+ 							GISTSTATE *giststate, List *splitinfo, bool unlockbuf);
+ static void gistprunepage(Relation rel, Page page, Buffer buffer,
+-						  Relation heapRel);
++						  Relation heapRel, bool multiEntry);
+ 
+ 
+ #define ROTATEDIST(d) do { \
+@@ -160,6 +160,11 @@ gistbuildempty(Relation index)
+  *
+  *	  This is the public interface routine for tuple insertion in GiSTs.
+  *	  It doesn't do any work; just locks the relation and passes the buck.
++ *
++ *	  If the index has a multi-entry column, the heap tuple can get several
++ *	  index tuples.  They are inserted one at a time.  If an error interrupts
++ *	  that, the ones already inserted stay behind, pointing to a heap tuple
++ *	  that never becomes visible; VACUUM removes them like any dead entry.
+  */
+ bool
+ gistinsert(Relation r, Datum *values, bool *isnull,
+@@ -169,7 +174,8 @@ gistinsert(Relation r, Datum *values, bool *isnull,
+ 		   IndexInfo *indexInfo)
+ {
+ 	GISTSTATE  *giststate = (GISTSTATE *) indexInfo->ii_AmCache;
+-	IndexTuple	itup;
++	IndexTuple *itups;
++	int			nitups;
+ 	MemoryContext oldCxt;
+ 
+ 	/* Initialize GISTSTATE cache if first call in this statement */
+@@ -184,10 +190,9 @@ gistinsert(Relation r, Datum *values, bool *isnull,
+ 
+ 	oldCxt = MemoryContextSwitchTo(giststate->tempCxt);
+ 
+-	itup = gistFormTuple(giststate, r, values, isnull, true);
+-	itup->t_tid = *ht_ctid;
+-
+-	gistdoinsert(r, itup, 0, giststate, heapRel, false);
++	itups = gistFormLeafTuples(giststate, r, values, isnull, ht_ctid, &nitups);
++	for (int i = 0; i < nitups; i++)
++		gistdoinsert(r, itups[i], 0, giststate, heapRel, false);
+ 
+ 	/* cleanup */
+ 	MemoryContextSwitchTo(oldCxt);
+@@ -278,7 +283,8 @@ gistplacetopage(Relation rel, Size freespace, GISTSTATE *giststate,
+ 	 */
+ 	if (is_split && GistPageIsLeaf(page) && GistPageHasGarbage(page))
+ 	{
+-		gistprunepage(rel, page, buffer, heapRel);
++		gistprunepage(rel, page, buffer, heapRel,
++					  giststate->multiEntryColumn >= 0);
+ 		is_split = gistnospace(page, itup, ntup, oldoffnum, freespace);
+ 	}
+ 
+@@ -1623,6 +1629,14 @@ initGISTstate(Relation index)
+ 		else
+ 			giststate->fetchFn[i].fn_oid = InvalidOid;
+ 
++		/* opclasses are not required to provide an extractValue method */
++		if (OidIsValid(index_getprocid(index, i + 1, GIST_EXTRACTVALUE_PROC)))
++			fmgr_info_copy(&(giststate->extractValueFn[i]),
++						   index_getprocinfo(index, i + 1, GIST_EXTRACTVALUE_PROC),
++						   scanCxt);
++		else
++			giststate->extractValueFn[i].fn_oid = InvalidOid;
++
+ 		/*
+ 		 * If the index column has a specified collation, we should honor that
+ 		 * while doing comparisons.  However, we may have a collatable storage
+@@ -1640,6 +1654,24 @@ initGISTstate(Relation index)
+ 			giststate->supportCollation[i] = DEFAULT_COLLATION_OID;
+ 	}
+ 
++	/*
++	 * A key column whose opclass has an extractValue function is multi-entry.
++	 * The values of the other columns are copied into each of its entries.
++	 * Two multi-entry columns would need an entry for every combination of
++	 * their entries, which we don't support.
++	 */
++	giststate->multiEntryColumn = -1;
++	for (i = 0; i < IndexRelationGetNumberOfKeyAttributes(index); i++)
++	{
++		if (!OidIsValid(giststate->extractValueFn[i].fn_oid))
++			continue;
++		if (giststate->multiEntryColumn >= 0)
++			ereport(ERROR,
++					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++					 errmsg("GiST indexes can have at most one multi-entry column")));
++		giststate->multiEntryColumn = i;
++	}
++
+ 	/* No opclass information for INCLUDE attributes */
+ 	for (; i < index->rd_att->natts; i++)
+ 	{
+@@ -1652,6 +1684,7 @@ initGISTstate(Relation index)
+ 		giststate->equalFn[i].fn_oid = InvalidOid;
+ 		giststate->distanceFn[i].fn_oid = InvalidOid;
+ 		giststate->fetchFn[i].fn_oid = InvalidOid;
++		giststate->extractValueFn[i].fn_oid = InvalidOid;
+ 		giststate->supportCollation[i] = InvalidOid;
+ 	}
+ 
+@@ -1667,12 +1700,59 @@ freeGISTstate(GISTSTATE *giststate)
+ 	MemoryContextDelete(giststate->scanCxt);
+ }
+ 
++/* A dead item's offset and heap TID, for gistUniqueHeapTids() */
++typedef struct GistDeadItem
++{
++	ItemPointerData htid;
++	OffsetNumber offnum;
++} GistDeadItem;
++
++static int
++gist_dead_item_cmp(const void *a, const void *b)
++{
++	return ItemPointerCompare(&((GistDeadItem *) a)->htid,
++							  &((GistDeadItem *) b)->htid);
++}
++
++/*
++ * Of the 'ndeletable' items in 'deletable', store in 'items' one for each
++ * distinct heap TID, and return how many that is.
++ */
++static int
++gistUniqueHeapTids(Page page, OffsetNumber *deletable, int ndeletable,
++				   OffsetNumber *items)
++{
++	GistDeadItem dead[MaxIndexTuplesPerPage];
++	int			nitems = 0;
++
++	for (int i = 0; i < ndeletable; i++)
++	{
++		ItemId		iid = PageGetItemId(page, deletable[i]);
++
++		dead[i].htid = ((IndexTuple) PageGetItem(page, iid))->t_tid;
++		dead[i].offnum = deletable[i];
++	}
++	qsort(dead, ndeletable, sizeof(GistDeadItem), gist_dead_item_cmp);
++
++	for (int i = 0; i < ndeletable; i++)
++	{
++		if (i == 0 || !ItemPointerEquals(&dead[i].htid, &dead[i - 1].htid))
++			items[nitems++] = dead[i].offnum;
++	}
++
++	return nitems;
++}
++
+ /*
+  * gistprunepage() -- try to remove LP_DEAD items from the given page.
+  * Function assumes that buffer is exclusively locked.
++ *
++ * 'multiEntry' says whether the index has a multi-entry column, so that
++ * several items can point to the same heap tuple.
+  */
+ static void
+-gistprunepage(Relation rel, Page page, Buffer buffer, Relation heapRel)
++gistprunepage(Relation rel, Page page, Buffer buffer, Relation heapRel,
++			  bool multiEntry)
+ {
+ 	OffsetNumber deletable[MaxIndexTuplesPerPage];
+ 	int			ndeletable = 0;
+@@ -1701,9 +1781,26 @@ gistprunepage(Relation rel, Page page, Buffer buffer, Relation heapRel)
+ 		TransactionId snapshotConflictHorizon = InvalidTransactionId;
+ 
+ 		if (XLogStandbyInfoActive() && RelationNeedsWAL(rel))
++		{
++			OffsetNumber uniqueitems[MaxIndexTuplesPerPage];
++			OffsetNumber *items = deletable;
++			int			nitems = ndeletable;
++
++			/*
++			 * index_compute_xid_horizon_for_tuples() wants each heap TID only
++			 * once.  The horizon depends only on the heap tuples, so it's
++			 * enough to pass one item per heap TID.
++			 */
++			if (multiEntry)
++			{
++				nitems = gistUniqueHeapTids(page, deletable, ndeletable,
++											uniqueitems);
++				items = uniqueitems;
++			}
+ 			snapshotConflictHorizon =
+ 				index_compute_xid_horizon_for_tuples(rel, heapRel, buffer,
+-													 deletable, ndeletable);
++													 items, nitems);
++		}
+ 
+ 		START_CRIT_SECTION();
+ 
+diff --git a/src/backend/access/gist/gistbuild.c b/src/backend/access/gist/gistbuild.c
+index 9e707167d98..50e94645399 100644
+--- a/src/backend/access/gist/gistbuild.c
++++ b/src/backend/access/gist/gistbuild.c
+@@ -149,7 +149,7 @@ static void gistBuildCallback(Relation index,
+ 							  bool tupleIsAlive,
+ 							  void *state);
+ static void gistBufferingBuildInsert(GISTBuildState *buildstate,
+-									 IndexTuple itup);
++									 IndexTuple *itups, int nitups);
+ static bool gistProcessItup(GISTBuildState *buildstate, IndexTuple itup,
+ 							BlockNumber startblkno, int startlevel);
+ static BlockNumber gistbufferinginserttuples(GISTBuildState *buildstate,
+@@ -372,25 +372,22 @@ gistSortedBuildCallback(Relation index,
+ {
+ 	GISTBuildState *buildstate = (GISTBuildState *) state;
+ 	MemoryContext oldCtx;
+-	Datum		compressed_values[INDEX_MAX_KEYS];
++	IndexTuple *itups;
++	int			nitups;
+ 
+ 	oldCtx = MemoryContextSwitchTo(buildstate->giststate->tempCxt);
+ 
+-	/* Form an index tuple and point it at the heap tuple */
+-	gistCompressValues(buildstate->giststate, index,
+-					   values, isnull,
+-					   true, compressed_values);
+-
+-	tuplesort_putindextuplevalues(buildstate->sortstate,
+-								  buildstate->indexrel,
+-								  tid,
+-								  compressed_values, isnull);
++	/* Form the index tuples, and add them to the sort */
++	itups = gistFormLeafTuples(buildstate->giststate, index,
++							   values, isnull, tid, &nitups);
++	for (int i = 0; i < nitups; i++)
++		tuplesort_putindextuple(buildstate->sortstate, itups[i]);
+ 
+ 	MemoryContextSwitchTo(oldCtx);
+ 	MemoryContextReset(buildstate->giststate->tempCxt);
+ 
+ 	/* Update tuple count. */
+-	buildstate->indtuples += 1;
++	buildstate->indtuples += nitups;
+ }
+ 
+ /*
+@@ -827,25 +824,28 @@ gistBuildCallback(Relation index,
+ 				  void *state)
+ {
+ 	GISTBuildState *buildstate = (GISTBuildState *) state;
+-	IndexTuple	itup;
+ 	MemoryContext oldCtx;
++	IndexTuple *itups;
++	int			nitups;
++	int64		prevtuples = buildstate->indtuples;
+ 
+ 	oldCtx = MemoryContextSwitchTo(buildstate->giststate->tempCxt);
+ 
+-	/* form an index tuple and point it at the heap tuple */
+-	itup = gistFormTuple(buildstate->giststate, index,
+-						 values, isnull,
+-						 true);
+-	itup->t_tid = *tid;
++	/* form the index tuples and point them at the heap tuple */
++	itups = gistFormLeafTuples(buildstate->giststate, index,
++							   values, isnull, tid, &nitups);
+ 
+ 	/* Update tuple count and total size. */
+-	buildstate->indtuples += 1;
+-	buildstate->indtuplesSize += IndexTupleSize(itup);
++	for (int i = 0; i < nitups; i++)
++	{
++		buildstate->indtuples += 1;
++		buildstate->indtuplesSize += IndexTupleSize(itups[i]);
++	}
+ 
+ 	/*
+ 	 * XXX In buffering builds, the tempCxt is also reset down inside
+ 	 * gistProcessEmptyingQueue().  This is not great because it risks
+-	 * confusion and possible use of dangling pointers (for example, itup
++	 * confusion and possible use of dangling pointers (for example, itups
+ 	 * might be already freed when control returns here).  It's generally
+ 	 * better that a memory context be "owned" by only one function.  However,
+ 	 * currently this isn't causing issues so it doesn't seem worth the amount
+@@ -854,7 +854,7 @@ gistBuildCallback(Relation index,
+ 	if (buildstate->buildMode == GIST_BUFFERING_ACTIVE)
+ 	{
+ 		/* We have buffers, so use them. */
+-		gistBufferingBuildInsert(buildstate, itup);
++		gistBufferingBuildInsert(buildstate, itups, nitups);
+ 	}
+ 	else
+ 	{
+@@ -862,15 +862,22 @@ gistBuildCallback(Relation index,
+ 		 * There's no buffers (yet). Since we already have the index relation
+ 		 * locked, we call gistdoinsert directly.
+ 		 */
+-		gistdoinsert(index, itup, buildstate->freespace,
+-					 buildstate->giststate, buildstate->heaprel, true);
++		for (int i = 0; i < nitups; i++)
++			gistdoinsert(index, itups[i], buildstate->freespace,
++						 buildstate->giststate, buildstate->heaprel, true);
+ 	}
+ 
+ 	MemoryContextSwitchTo(oldCtx);
+ 	MemoryContextReset(buildstate->giststate->tempCxt);
+ 
++	/*
++	 * The checks below are done every so many index tuples.  A heap tuple can
++	 * add several index tuples at once, so check whether the count went past
++	 * a multiple of the step, rather than whether it is one.
++	 */
+ 	if (buildstate->buildMode == GIST_BUFFERING_ACTIVE &&
+-		buildstate->indtuples % BUFFERING_MODE_TUPLE_SIZE_STATS_TARGET == 0)
++		prevtuples / BUFFERING_MODE_TUPLE_SIZE_STATS_TARGET !=
++		buildstate->indtuples / BUFFERING_MODE_TUPLE_SIZE_STATS_TARGET)
+ 	{
+ 		/* Adjust the target buffer size now */
+ 		buildstate->gfbb->pagesPerBuffer =
+@@ -888,7 +895,8 @@ gistBuildCallback(Relation index,
+ 	 * some idea of the average tuple size.
+ 	 */
+ 	if ((buildstate->buildMode == GIST_BUFFERING_AUTO &&
+-		 buildstate->indtuples % BUFFERING_MODE_SWITCH_CHECK_STEP == 0 &&
++		 prevtuples / BUFFERING_MODE_SWITCH_CHECK_STEP !=
++		 buildstate->indtuples / BUFFERING_MODE_SWITCH_CHECK_STEP &&
+ 		 effective_cache_size < smgrnblocks(RelationGetSmgr(index),
+ 											MAIN_FORKNUM)) ||
+ 		(buildstate->buildMode == GIST_BUFFERING_STATS &&
+@@ -904,12 +912,17 @@ gistBuildCallback(Relation index,
+ 
+ /*
+  * Insert function for buffering index build.
++ *
++ * The tuples are all put in the buffers before any buffer is emptied, since
++ * emptying resets tempCxt, which may hold them.
+  */
+ static void
+-gistBufferingBuildInsert(GISTBuildState *buildstate, IndexTuple itup)
++gistBufferingBuildInsert(GISTBuildState *buildstate, IndexTuple *itups,
++						 int nitups)
+ {
+-	/* Insert the tuple to buffers. */
+-	gistProcessItup(buildstate, itup, 0, buildstate->gfbb->rootlevel);
++	/* Insert the tuples to buffers. */
++	for (int i = 0; i < nitups; i++)
++		gistProcessItup(buildstate, itups[i], 0, buildstate->gfbb->rootlevel);
+ 
+ 	/* If we filled up (half of a) buffer, process buffer emptying. */
+ 	gistProcessEmptyingQueue(buildstate);
+diff --git a/src/backend/access/gist/gistget.c b/src/backend/access/gist/gistget.c
+index 484e581b361..84038a0ab06 100644
+--- a/src/backend/access/gist/gistget.c
++++ b/src/backend/access/gist/gistget.c
+@@ -169,7 +169,12 @@ gistindex_keytest(IndexScanDesc scan,
+ 							  giststate->leafTupdesc,
+ 							  &isNull);
+ 
+-		if (key->sk_flags & SK_ISNULL)
++		if (key->sk_flags & GIST_SK_RECHECK_ONLY)
++		{
++			/* see gistrescan */
++			*recheck_p = true;
++		}
++		else if (key->sk_flags & SK_ISNULL)
+ 		{
+ 			/*
+ 			 * On non-leaf page we can't conclude that child hasn't NULL
+@@ -450,7 +455,8 @@ gistScanPage(IndexScanDesc scan, GISTSearchItem *pageItem,
+ 		{
+ 			/*
+ 			 * getbitmap scan, so just push heap tuple TIDs into the bitmap
+-			 * without worrying about ordering
++			 * without worrying about ordering (or about TIDs that are already
++			 * in it, from other entries of a multi-entry tuple)
+ 			 */
+ 			tbm_add_tuples(tbm, &it->t_tid, 1, recheck);
+ 			(*ntids)++;
+@@ -458,8 +464,13 @@ gistScanPage(IndexScanDesc scan, GISTSearchItem *pageItem,
+ 		else if (scan->numberOfOrderBys == 0 && GistPageIsLeaf(page))
+ 		{
+ 			/*
+-			 * Non-ordered scan, so report tuples in so->pageData[]
++			 * Non-ordered scan, so report tuples in so->pageData[], skipping
++			 * heap tuples already reported through another of their entries
+ 			 */
++			if ((it->t_info & GIST_MULTIENTRY_MASK) &&
++				!TidSetAdd(so->returnedTids, &it->t_tid))
++				continue;
++
+ 			so->pageData[so->nPageData].heapPtr = it->t_tid;
+ 			so->pageData[so->nPageData].recheck = recheck;
+ 			so->pageData[so->nPageData].offnum = i;
+@@ -489,6 +500,19 @@ gistScanPage(IndexScanDesc scan, GISTSearchItem *pageItem,
+ 
+ 			oldcxt = MemoryContextSwitchTo(so->queueCxt);
+ 
++			/*
++			 * Skip heap tuples already returned through another of their
++			 * entries.  Otherwise, queue the entry even if another entry of
++			 * the heap tuple is queued already: getNextNearest returns the
++			 * heap tuple through whichever is nearest.
++			 */
++			if ((it->t_info & GIST_MULTIENTRY_MASK) &&
++				TidSetIsMember(so->returnedTids, &it->t_tid))
++			{
++				MemoryContextSwitchTo(oldcxt);
++				continue;
++			}
++
+ 			/* Create new GISTSearchItem for this item */
+ 			item = palloc(SizeOfGISTSearchItem(scan->numberOfOrderBys));
+ 
+@@ -499,6 +523,8 @@ gistScanPage(IndexScanDesc scan, GISTSearchItem *pageItem,
+ 				item->data.heap.heapPtr = it->t_tid;
+ 				item->data.heap.recheck = recheck;
+ 				item->data.heap.recheckDistances = recheck_distances;
++				item->data.heap.multiEntry =
++					(it->t_info & GIST_MULTIENTRY_MASK) != 0;
+ 
+ 				/*
+ 				 * In an index-only scan, also fetch the data from the tuple.
+@@ -581,7 +607,18 @@ getNextNearest(IndexScanDesc scan)
+ 
+ 		if (GISTSearchItemIsHeap(*item))
+ 		{
+-			/* found a heap item at currently minimal distance */
++			/*
++			 * Found a heap item at currently minimal distance.  If it's an
++			 * entry of a multi-entry tuple, the heap tuple may have been
++			 * returned already, through a nearer entry.
++			 */
++			if (item->data.heap.multiEntry &&
++				!TidSetAdd(so->returnedTids, &item->data.heap.heapPtr))
++			{
++				pfree(item);
++				continue;
++			}
++
+ 			scan->xs_heaptid = item->data.heap.heapPtr;
+ 			scan->xs_recheck = item->data.heap.recheck;
+ 
+@@ -637,6 +674,10 @@ gistgettuple(IndexScanDesc scan, ScanDirection dir)
+ 		if (so->pageDataCxt)
+ 			MemoryContextReset(so->pageDataCxt);
+ 
++		/* queueCxt is reset at rescan, so this lives until then */
++		if (so->giststate->multiEntryColumn >= 0)
++			so->returnedTids = TidSetCreate(so->queueCxt);
++
+ 		fakeItem.blkno = GIST_ROOT_BLKNO;
+ 		memset(&fakeItem.data.parentlsn, 0, sizeof(GistNSN));
+ 		gistScanPage(scan, &fakeItem, NULL, NULL, NULL);
+@@ -800,6 +841,11 @@ gistgetbitmap(IndexScanDesc scan, TIDBitmap *tbm)
+ bool
+ gistcanreturn(Relation index, int attno)
+ {
++	/* A multi-entry column holds the entries, not the indexed value */
++	if (attno <= IndexRelationGetNumberOfKeyAttributes(index) &&
++		OidIsValid(index_getprocid(index, attno, GIST_EXTRACTVALUE_PROC)))
++		return false;
++
+ 	if (attno > IndexRelationGetNumberOfKeyAttributes(index) ||
+ 		OidIsValid(index_getprocid(index, attno, GIST_FETCH_PROC)) ||
+ 		!OidIsValid(index_getprocid(index, attno, GIST_COMPRESS_PROC)))
+diff --git a/src/backend/access/gist/gistscan.c b/src/backend/access/gist/gistscan.c
+index d8eaeb1ef45..9a2c81ec3e0 100644
+--- a/src/backend/access/gist/gistscan.c
++++ b/src/backend/access/gist/gistscan.c
+@@ -170,6 +170,7 @@ gistrescan(IndexScanDesc scan, ScanKey key, int nkeys,
+ 		MemoryContextReset(so->queueCxt);
+ 		first_time = false;
+ 	}
++	so->returnedTids = NULL;	/* gistgettuple makes it, in queueCxt */
+ 
+ 	/*
+ 	 * If we're doing an index-only scan, on the first call, also initialize a
+@@ -344,6 +345,41 @@ gistrescan(IndexScanDesc scan, ScanKey key, int nkeys,
+ 			pfree(fn_extras);
+ 	}
+ 
++	/*
++	 * Some keys on a multi-entry column can't be tested on index entries, and
++	 * are left to the recheck.  A heap tuple satisfies several such keys when
++	 * each is satisfied by one of its entries, not necessarily all by the
++	 * same entry, so only one of them can be tested.  And if the scan is
++	 * ordered by the multi-entry column, none can be: the distance of a heap
++	 * tuple is that of its nearest entry, which needn't satisfy any key, so
++	 * the scan must find the heap tuple through that entry.  (IS NULL and IS
++	 * NOT NULL keys can always be tested, since an entry is NULL exactly when
++	 * the indexed value is.)
++	 */
++	if (key && scan->numberOfKeys > 0 && so->giststate->multiEntryColumn >= 0)
++	{
++		int			mecol = so->giststate->multiEntryColumn;
++		bool		ordered = false;
++		bool		tested = false;
++
++		for (i = 0; i < scan->numberOfOrderBys; i++)
++		{
++			if (scan->orderByData[i].sk_attno - 1 == mecol)
++				ordered = true;
++		}
++
++		for (i = 0; i < scan->numberOfKeys; i++)
++		{
++			ScanKey		skey = scan->keyData + i;
++
++			if (skey->sk_attno - 1 != mecol || (skey->sk_flags & SK_ISNULL))
++				continue;
++			if (ordered || tested)
++				skey->sk_flags |= GIST_SK_RECHECK_ONLY;
++			tested = true;
++		}
++	}
++
+ 	/* any previous xs_hitup will have been pfree'd in context resets above */
+ 	scan->xs_hitup = NULL;
+ }
+diff --git a/src/backend/access/gist/gistutil.c b/src/backend/access/gist/gistutil.c
+index 7d4d7f733e4..22904610ef7 100644
+--- a/src/backend/access/gist/gistutil.c
++++ b/src/backend/access/gist/gistutil.c
+@@ -592,6 +592,63 @@ gistFormTuple(GISTSTATE *giststate, Relation r,
+ 	return res;
+ }
+ 
++/*
++ * Form the leaf index tuples for one heap tuple, with heap TID 'htid'.
++ *
++ * That is a single tuple, unless the index has a multi-entry column and the
++ * value in it is not NULL.  The opclass's extractValue function then splits
++ * the value into entries, and each entry gets a tuple of its own, with a copy
++ * of the other columns.  If there is more than one entry, the tuples are
++ * marked with GIST_MULTIENTRY_MASK.
++ *
++ * values[] and isnull[] are left unchanged: after an insertion, the executor
++ * can use them to probe for exclusion constraint conflicts.
++ */
++IndexTuple *
++gistFormLeafTuples(GISTSTATE *giststate, Relation r,
++				   const Datum *values, const bool *isnull,
++				   ItemPointer htid, int *ntuples)
++{
++	int			mecol = giststate->multiEntryColumn;
++	Datum		entryvalues[INDEX_MAX_KEYS];
++	Datum	   *entries;
++	int32		nentries = 0;
++	IndexTuple *itups;
++
++	if (mecol < 0 || isnull[mecol])
++	{
++		itups = palloc_object(IndexTuple);
++		itups[0] = gistFormTuple(giststate, r, values, isnull, true);
++		itups[0]->t_tid = *htid;
++		*ntuples = 1;
++		return itups;
++	}
++
++	entries = (Datum *)
++		DatumGetPointer(FunctionCall2Coll(&giststate->extractValueFn[mecol],
++										  giststate->supportCollation[mecol],
++										  values[mecol],
++										  PointerGetDatum(&nentries)));
++	if (nentries <= 0)
++		elog(ERROR, "extractValue function for column %d of index \"%s\" returned no entries",
++			 mecol + 1, RelationGetRelationName(r));
++
++	memcpy(entryvalues, values,
++		   IndexRelationGetNumberOfAttributes(r) * sizeof(Datum));
++	itups = palloc_array(IndexTuple, nentries);
++	for (int i = 0; i < nentries; i++)
++	{
++		entryvalues[mecol] = entries[i];
++		itups[i] = gistFormTuple(giststate, r, entryvalues, isnull, true);
++		itups[i]->t_tid = *htid;
++		if (nentries > 1)
++			itups[i]->t_info |= GIST_MULTIENTRY_MASK;
++	}
++	*ntuples = nentries;
++
++	return itups;
++}
++
+ void
+ gistCompressValues(GISTSTATE *giststate, Relation r,
+ 				   const Datum *attdata, const bool *isnull, bool isleaf, Datum *compatt)
+diff --git a/src/backend/access/gist/gistvalidate.c b/src/backend/access/gist/gistvalidate.c
+index 2ed6f74fce9..384fd39bfc2 100644
+--- a/src/backend/access/gist/gistvalidate.c
++++ b/src/backend/access/gist/gistvalidate.c
+@@ -144,6 +144,10 @@ gistvalidate(Oid opclassoid)
+ 					procform->amproclefttype == ANYOID &&
+ 					procform->amprocrighttype == ANYOID;
+ 				break;
++			case GIST_EXTRACTVALUE_PROC:
++				ok = check_amproc_signature(procform->amproc, INTERNALOID, false,
++											2, 2, opcintype, INTERNALOID);
++				break;
+ 			default:
+ 				ereport(INFO,
+ 						(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+@@ -265,7 +269,8 @@ gistvalidate(Oid opclassoid)
+ 		if (i == GIST_DISTANCE_PROC || i == GIST_FETCH_PROC ||
+ 			i == GIST_COMPRESS_PROC || i == GIST_DECOMPRESS_PROC ||
+ 			i == GIST_OPTIONS_PROC || i == GIST_SORTSUPPORT_PROC ||
+-			i == GIST_TRANSLATE_CMPTYPE_PROC)
++			i == GIST_TRANSLATE_CMPTYPE_PROC ||
++			i == GIST_EXTRACTVALUE_PROC)
+ 			continue;			/* optional methods */
+ 		ereport(INFO,
+ 				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+@@ -274,6 +279,21 @@ gistvalidate(Oid opclassoid)
+ 		result = false;
+ 	}
+ 
++	/*
++	 * A multi-entry column holds the entries, from which a fetch function
++	 * can't recover the indexed value.
++	 */
++	if (opclassgroup &&
++		(opclassgroup->functionset & (((uint64) 1) << GIST_EXTRACTVALUE_PROC)) &&
++		(opclassgroup->functionset & (((uint64) 1) << GIST_FETCH_PROC)))
++	{
++		ereport(INFO,
++				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
++				 errmsg("operator class \"%s\" of access method %s cannot have both extractValue and fetch support functions",
++						opclassname, "gist")));
++		result = false;
++	}
++
+ 	ReleaseCatCacheList(proclist);
+ 	ReleaseCatCacheList(oprlist);
+ 	ReleaseSysCache(classtup);
+@@ -337,6 +357,7 @@ gistadjustmembers(Oid opfamilyoid,
+ 			case GIST_OPTIONS_PROC:
+ 			case GIST_SORTSUPPORT_PROC:
+ 			case GIST_TRANSLATE_CMPTYPE_PROC:
++			case GIST_EXTRACTVALUE_PROC:
+ 				/* Optional, so force it to be a soft family dependency */
+ 				op->ref_is_hard = false;
+ 				op->ref_is_family = true;
+diff --git a/src/include/access/gist.h b/src/include/access/gist.h
+index 2b77a778973..af651023e67 100644
+--- a/src/include/access/gist.h
++++ b/src/include/access/gist.h
+@@ -41,7 +41,8 @@
+ #define GIST_OPTIONS_PROC				10
+ #define GIST_SORTSUPPORT_PROC			11
+ #define GIST_TRANSLATE_CMPTYPE_PROC		12
+-#define GISTNProcs					12
++#define GIST_EXTRACTVALUE_PROC			13
++#define GISTNProcs					13
+ 
+ /*
+  * Page opaque data in a GiST index page.
+diff --git a/src/include/access/gist_private.h b/src/include/access/gist_private.h
+index 39404ec7cdb..c1b40a61ed7 100644
+--- a/src/include/access/gist_private.h
++++ b/src/include/access/gist_private.h
+@@ -17,6 +17,7 @@
+ #include "access/amapi.h"
+ #include "access/gist.h"
+ #include "access/itup.h"
++#include "access/tidset.h"
+ #include "lib/pairingheap.h"
+ #include "storage/bufmgr.h"
+ #include "storage/buffile.h"
+@@ -38,6 +39,22 @@
+  */
+ #define GIST_MAX_SPLIT_PAGES		75
+ 
++/*
++ * An index column whose opclass has an extractValue support function is
++ * multi-entry: each heap tuple gets one index tuple per entry that
++ * extractValue returns for it, all with the same heap TID.  The index tuples
++ * of a heap tuple that got more than one entry carry this bit in t_info, so
++ * that scans know to return that heap TID only once.  Index tuples without it
++ * have a heap TID that is unique in the index.
++ */
++#define GIST_MULTIENTRY_MASK		INDEX_AM_RESERVED_BIT
++
++/*
++ * Scan key flag: test this key only at recheck, not against index entries.
++ * See gistrescan().  (Scan key flag bits 16-31 are reserved for AMs.)
++ */
++#define GIST_SK_RECHECK_ONLY		0x00010000
++
+ /* Buffer lock modes */
+ #define GIST_SHARE	BUFFER_LOCK_SHARE
+ #define GIST_EXCLUSIVE	BUFFER_LOCK_EXCLUSIVE
+@@ -92,9 +109,13 @@ typedef struct GISTSTATE
+ 	FmgrInfo	equalFn[INDEX_MAX_KEYS];
+ 	FmgrInfo	distanceFn[INDEX_MAX_KEYS];
+ 	FmgrInfo	fetchFn[INDEX_MAX_KEYS];
++	FmgrInfo	extractValueFn[INDEX_MAX_KEYS];
+ 
+ 	/* Collations to pass to the support functions */
+ 	Oid			supportCollation[INDEX_MAX_KEYS];
++
++	/* The multi-entry key column (0-based), or -1 if there is none */
++	int			multiEntryColumn;
+ } GISTSTATE;
+ 
+ 
+@@ -124,6 +145,7 @@ typedef struct GISTSearchHeapItem
+ 								 * index-only scans */
+ 	OffsetNumber offnum;		/* track offset in page to mark tuple as
+ 								 * LP_DEAD */
++	bool		multiEntry;		/* T if GIST_MULTIENTRY_MASK was set */
+ } GISTSearchHeapItem;
+ 
+ /* Unvisited item, either index page or heap tuple */
+@@ -161,6 +183,13 @@ typedef struct GISTScanOpaqueData
+ 	bool		qual_ok;		/* false if qual can never be satisfied */
+ 	bool		firstCall;		/* true until first gistgettuple call */
+ 
++	/*
++	 * Heap TIDs of multi-entry tuples returned so far by gistgettuple, so
++	 * that each is returned only once.  NULL if the index has no multi-entry
++	 * column.
++	 */
++	TidSet	   *returnedTids;
++
+ 	/* pre-allocated workspace arrays */
+ 	IndexOrderByDistance *distances;	/* output area for gistindex_keytest */
+ 
+@@ -503,6 +532,9 @@ extern IndexTuple gistgetadjusted(Relation r,
+ 								  GISTSTATE *giststate);
+ extern IndexTuple gistFormTuple(GISTSTATE *giststate,
+ 								Relation r, const Datum *attdata, const bool *isnull, bool isleaf);
++extern IndexTuple *gistFormLeafTuples(GISTSTATE *giststate, Relation r,
++									  const Datum *values, const bool *isnull,
++									  ItemPointer htid, int *ntuples);
+ extern void gistCompressValues(GISTSTATE *giststate, Relation r,
+ 							   const Datum *attdata, const bool *isnull, bool isleaf, Datum *compatt);
+ 

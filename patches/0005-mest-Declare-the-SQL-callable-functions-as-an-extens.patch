@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Schoemans <maxime.schoemans@proton.me>
+Date: Mon, 28 Dec 2026 02:53:12 +0100
+Subject: [PATCH 5/5] mest: Declare the SQL-callable functions as an extension
+ has to
+
+---
+ src/backend/access/gist/gist.c       | 1 +
+ src/backend/access/gist/gistutil.c   | 1 +
+ src/backend/access/spgist/spgutils.c | 1 +
+ 3 files changed, 3 insertions(+)
+
+diff --git a/src/backend/access/gist/gist.c b/src/backend/access/gist/gist.c
+index 119993ca540..66afe9ab1ff 100644
+--- a/src/backend/access/gist/gist.c
++++ b/src/backend/access/gist/gist.c
+@@ -55,6 +55,7 @@ static void gistprunepage(Relation rel, Page page, Buffer buffer,
+  * GiST handler function: return IndexAmRoutine with access method parameters
+  * and callbacks.
+  */
++PG_FUNCTION_INFO_V1(gisthandler);
+ Datum
+ gisthandler(PG_FUNCTION_ARGS)
+ {
+diff --git a/src/backend/access/gist/gistutil.c b/src/backend/access/gist/gistutil.c
+index b80319db76d..30eb03d9cd3 100644
+--- a/src/backend/access/gist/gistutil.c
++++ b/src/backend/access/gist/gistutil.c
+@@ -1123,6 +1123,7 @@ gistGetFakeLSN(Relation rel)
+  * This is a stratnum translation support function for GiST opclasses that use
+  * the RT*StrategyNumber constants.
+  */
++PG_FUNCTION_INFO_V1(gist_translate_cmptype_common);
+ Datum
+ gist_translate_cmptype_common(PG_FUNCTION_ARGS)
+ {
+diff --git a/src/backend/access/spgist/spgutils.c b/src/backend/access/spgist/spgutils.c
+index 7fa6b89af5f..dabb7f3c005 100644
+--- a/src/backend/access/spgist/spgutils.c
++++ b/src/backend/access/spgist/spgutils.c
+@@ -40,6 +40,7 @@
+  * SP-GiST handler function: return IndexAmRoutine with access method parameters
+  * and callbacks.
+  */
++PG_FUNCTION_INFO_V1(spghandler);
+ Datum
+ spghandler(PG_FUNCTION_ARGS)
+ {

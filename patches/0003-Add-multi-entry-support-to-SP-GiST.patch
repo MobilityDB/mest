@@ -1,0 +1,615 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Schoemans <maxime.schoemans@enterprisedb.com>
+Date: Wed, 16 Dec 2026 20:07:25 +0100
+Subject: [PATCH 3/5] Add multi-entry support to SP-GiST
+
+Add the extractValue support function to SP-GiST too, as support
+function 8, with the same signature and rules as GiST's: each value to
+be indexed is split into entries, each of which gets a leaf tuple of its
+own.  The entries are passed to compress, if there is one, and are
+otherwise of the leaf type, so compress is optional for an operator
+class with extractValue even when the leaf type differs from the input
+type.  An operator class can't have both extractValue and canReturnData.
+
+Leaf tuples of a heap tuple that got more than one entry carry a new
+flag bit in t_info, which doPickSplit preserves.  As in GiST, scans that
+return tuples one at a time skip the heap TIDs of flagged tuples they
+have returned already, using a TidSet; bitmap scans don't need to.  When
+a scan has several quals, only one of them is tested on the entries of a
+multi-entry index, and every result is rechecked; in an ordered scan,
+none of them is.
+
+spginsert() and spgistBuildCallback() now share spgInsertEntries(),
+which inserts all the entries of a heap tuple.  It no longer resets the
+caller's memory context when spgdoinsert() has to be retried, since that
+context holds the entries; the memory of a failed attempt is freed along
+with it.
+
+Also make spgdoinsert() decide whether to detoast the leaf datum by the
+leaf type's typlen rather than the input type's, which differ once
+extractValue changes the type.
+---
+ src/backend/access/spgist/spgdoinsert.c | 20 ++++--
+ src/backend/access/spgist/spginsert.c   | 65 +++++++++++--------
+ src/backend/access/spgist/spgscan.c     | 84 +++++++++++++++++++++----
+ src/backend/access/spgist/spgutils.c    | 44 ++++++++++++-
+ src/backend/access/spgist/spgvalidate.c | 29 ++++++++-
+ src/include/access/spgist.h             |  3 +-
+ src/include/access/spgist_private.h     | 30 ++++++++-
+ 7 files changed, 228 insertions(+), 47 deletions(-)
+
+diff --git a/src/backend/access/spgist/spgdoinsert.c b/src/backend/access/spgist/spgdoinsert.c
+index af6b27b2135..68c017faaf5 100644
+--- a/src/backend/access/spgist/spgdoinsert.c
++++ b/src/backend/access/spgist/spgdoinsert.c
+@@ -850,6 +850,7 @@ doPickSplit(Relation index, SpGistState *state,
+ 			newLeafs[i] = spgFormLeafTuple(state, &oldLeafs[i]->heapPtr,
+ 										   leafDatums,
+ 										   leafIsnulls);
++			SGLT_SET_MULTIENTRY(newLeafs[i], SGLT_GET_MULTIENTRY(oldLeafs[i]));
+ 			totalLeafSizes += newLeafs[i]->size + sizeof(ItemIdData);
+ 		}
+ 	}
+@@ -886,6 +887,7 @@ doPickSplit(Relation index, SpGistState *state,
+ 			newLeafs[i] = spgFormLeafTuple(state, &oldLeafs[i]->heapPtr,
+ 										   leafDatums,
+ 										   leafIsnulls);
++			SGLT_SET_MULTIENTRY(newLeafs[i], SGLT_GET_MULTIENTRY(oldLeafs[i]));
+ 			totalLeafSizes += newLeafs[i]->size + sizeof(ItemIdData);
+ 		}
+ 	}
+@@ -1909,10 +1911,14 @@ spgSplitNodeAction(Relation index, SpGistState *state,
+  * Returns true on success, false if we failed to complete the insertion
+  * (typically because of conflict with a concurrent insert).  In the latter
+  * case, caller should re-call spgdoinsert() with the same args.
++ *
++ * multiEntry says whether the item is one of several entries of the heap
++ * tuple, so that its leaf tuple gets the multi-entry flag.
+  */
+ bool
+ spgdoinsert(Relation index, SpGistState *state,
+-			ItemPointer heapPtr, Datum *datums, bool *isnulls)
++			ItemPointer heapPtr, const Datum *datums, const bool *isnulls,
++			bool multiEntry)
+ {
+ 	bool		result = true;
+ 	TupleDesc	leafDescriptor = state->leafTupDesc;
+@@ -1937,8 +1943,10 @@ spgdoinsert(Relation index, SpGistState *state,
+ 	 * Prepare the leaf datum to insert.
+ 	 *
+ 	 * If an optional "compress" method is provided, then call it to form the
+-	 * leaf key datum from the input datum.  Otherwise, store the input datum
+-	 * as is.  Since we don't use index_form_tuple in this AM, we have to make
++	 * leaf key datum from the input datum.  Otherwise store the input datum
++	 * as is; it is of the leaf type, since without "compress" that's the type
++	 * of the indexed values or of the entries that "extractValue" makes of
++	 * them.  Since we don't use index_form_tuple in this AM, we have to make
+ 	 * sure value to be inserted is not toasted; FormIndexDatum doesn't
+ 	 * guarantee that.  But we assume the "compress" method to return an
+ 	 * untoasted value.
+@@ -1957,9 +1965,10 @@ spgdoinsert(Relation index, SpGistState *state,
+ 		}
+ 		else
+ 		{
+-			Assert(state->attLeafType.type == state->attType.type);
++			Assert(state->attLeafType.type == state->attType.type ||
++				   state->multiEntry);
+ 
+-			if (state->attType.attlen == -1)
++			if (state->attLeafType.attlen == -1)
+ 				leafDatums[spgKeyColumn] =
+ 					PointerGetDatum(PG_DETOAST_DATUM(datums[spgKeyColumn]));
+ 			else
+@@ -2111,6 +2120,7 @@ spgdoinsert(Relation index, SpGistState *state,
+ 						sizeToSplit;
+ 
+ 			leafTuple = spgFormLeafTuple(state, heapPtr, leafDatums, isnulls);
++			SGLT_SET_MULTIENTRY(leafTuple, multiEntry);
+ 			if (leafTuple->size + sizeof(ItemIdData) <=
+ 				SpGistPageGetFreeSpace(current.page, 1))
+ 			{
+diff --git a/src/backend/access/spgist/spginsert.c b/src/backend/access/spgist/spginsert.c
+index 6a61e093fa0..6573aba1d3d 100644
+--- a/src/backend/access/spgist/spginsert.c
++++ b/src/backend/access/spgist/spginsert.c
+@@ -36,6 +36,42 @@ typedef struct
+ } SpGistBuildState;
+ 
+ 
++/*
++ * Insert the index entries of one heap tuple, and return how many there are.
++ *
++ * spgdoinsert() fails if it runs into a concurrent insertion, or, even in an
++ * index build, into a buffer lock held by bgwriter or checkpointer, and then
++ * has to be retried.  The memory that the failed attempts used is freed
++ * along with the caller's memory context, which also holds the entries.
++ *
++ * If an error interrupts the insertion of several entries, the ones already
++ * inserted stay behind, pointing to a heap tuple that never becomes visible;
++ * VACUUM removes them like any dead entry.
++ */
++static int
++spgInsertEntries(Relation index, SpGistState *state, ItemPointer htid,
++				 const Datum *values, const bool *isnull)
++{
++	Datum		entryvalues[INDEX_MAX_KEYS];
++	Datum	   *entries;
++	int			nentries;
++
++	entries = spgExtractEntries(state, values[spgKeyColumn],
++								isnull[spgKeyColumn], &nentries);
++
++	memcpy(entryvalues, values,
++		   IndexRelationGetNumberOfAttributes(index) * sizeof(Datum));
++	for (int i = 0; i < nentries; i++)
++	{
++		entryvalues[spgKeyColumn] = entries[i];
++		while (!spgdoinsert(index, state, htid, entryvalues, isnull,
++							nentries > 1))
++			;
++	}
++
++	return nentries;
++}
++
+ /* Callback to process one heap tuple during table_index_build_scan */
+ static void
+ spgistBuildCallback(Relation index, ItemPointer tid, Datum *values,
+@@ -47,20 +83,9 @@ spgistBuildCallback(Relation index, ItemPointer tid, Datum *values,
+ 	/* Work in temp context, and reset it after each tuple */
+ 	oldCtx = MemoryContextSwitchTo(buildstate->tmpCtx);
+ 
+-	/*
+-	 * Even though no concurrent insertions can be happening, we still might
+-	 * get a buffer-locking failure due to bgwriter or checkpointer taking a
+-	 * lock on some buffer.  So we need to be willing to retry.  We can flush
+-	 * any temp data when retrying.
+-	 */
+-	while (!spgdoinsert(index, &buildstate->spgstate, tid,
+-						values, isnull))
+-	{
+-		MemoryContextReset(buildstate->tmpCtx);
+-	}
+-
+-	/* Update total tuple count */
+-	buildstate->indtuples += 1;
++	/* Insert the entries, and update total tuple count */
++	buildstate->indtuples += spgInsertEntries(index, &buildstate->spgstate,
++											  tid, values, isnull);
+ 
+ 	MemoryContextSwitchTo(oldCtx);
+ 	MemoryContextReset(buildstate->tmpCtx);
+@@ -197,17 +222,7 @@ spginsert(Relation index, Datum *values, bool *isnull,
+ 
+ 	initSpGistState(&spgstate, index);
+ 
+-	/*
+-	 * We might have to repeat spgdoinsert() multiple times, if conflicts
+-	 * occur with concurrent insertions.  If so, reset the insertCtx each time
+-	 * to avoid cumulative memory consumption.  That means we also have to
+-	 * redo initSpGistState(), but it's cheap enough not to matter.
+-	 */
+-	while (!spgdoinsert(index, &spgstate, ht_ctid, values, isnull))
+-	{
+-		MemoryContextReset(insertCtx);
+-		initSpGistState(&spgstate, index);
+-	}
++	spgInsertEntries(index, &spgstate, ht_ctid, values, isnull);
+ 
+ 	SpGistUpdateMetaPage(index);
+ 
+diff --git a/src/backend/access/spgist/spgscan.c b/src/backend/access/spgist/spgscan.c
+index 732e5c45ce2..b4514b1bb14 100644
+--- a/src/backend/access/spgist/spgscan.c
++++ b/src/backend/access/spgist/spgscan.c
+@@ -156,6 +156,7 @@ resetSpGistScanOpaque(SpGistScanOpaque so)
+ 	MemoryContext oldCtx;
+ 
+ 	MemoryContextReset(so->traversalCxt);
++	so->returnedTids = NULL;	/* spggettuple makes it, in traversalCxt */
+ 
+ 	oldCtx = MemoryContextSwitchTo(so->traversalCxt);
+ 
+@@ -251,6 +252,7 @@ spgPrepareScanKeys(IndexScanDesc scan)
+ 		so->searchNulls = true;
+ 		so->searchNonNulls = true;
+ 		so->numberOfKeys = 0;
++		so->recheckAll = false;
+ 		return;
+ 	}
+ 
+@@ -285,6 +287,27 @@ spgPrepareScanKeys(IndexScanDesc scan)
+ 	if (haveIsNull && haveNotNull)
+ 		qual_ok = false;
+ 
++	/*
++	 * With a multi-entry column, some quals can't be tested on index entries,
++	 * and are left to the recheck.  A heap tuple satisfies several quals when
++	 * each is satisfied by one of its entries, not necessarily all by the
++	 * same entry, so only one of them can be tested.  And in an ordered scan,
++	 * none can be: the distance of a heap tuple is that of its nearest entry,
++	 * which needn't satisfy any qual, so the scan must find the heap tuple
++	 * through that entry.
++	 */
++	so->recheckAll = false;
++	if (so->state.multiEntry && so->numberOfNonNullOrderBys > 0)
++	{
++		so->recheckAll = nkeys > 0;
++		nkeys = 0;
++	}
++	else if (so->state.multiEntry && nkeys > 1)
++	{
++		so->recheckAll = true;
++		nkeys = 1;
++	}
++
+ 	/* Emit results */
+ 	if (qual_ok)
+ 	{
+@@ -502,6 +525,7 @@ spgNewHeapItem(SpGistScanOpaque so, int level, SpGistLeafTuple leafTuple,
+ 	item->isLeaf = true;
+ 	item->recheck = recheck;
+ 	item->recheckDistances = recheckDistances;
++	item->multiEntry = SGLT_GET_MULTIENTRY(leafTuple);
+ 
+ 	return item;
+ }
+@@ -561,7 +585,7 @@ spgLeafTest(SpGistScanOpaque so, SpGistSearchItem *item,
+ 												so->indexCollation,
+ 												PointerGetDatum(&in),
+ 												PointerGetDatum(&out)));
+-		recheck = out.recheck;
++		recheck = out.recheck || so->recheckAll;
+ 		recheckDistances = out.recheckDistances;
+ 		leafValue = out.leafValue;
+ 		distances = out.distances;
+@@ -576,21 +600,39 @@ spgLeafTest(SpGistScanOpaque so, SpGistSearchItem *item,
+ 		{
+ 			/* the scan is ordered -> add the item to the queue */
+ 			MemoryContext oldCxt = MemoryContextSwitchTo(so->traversalCxt);
+-			SpGistSearchItem *heapItem = spgNewHeapItem(so, item->level,
+-														leafTuple,
+-														leafValue,
+-														recheck,
+-														recheckDistances,
+-														isnull,
+-														distances);
++			SpGistSearchItem *heapItem;
+ 
++			/*
++			 * Skip heap tuples already returned through another of their
++			 * entries.  Otherwise, queue the entry even if another entry of
++			 * the heap tuple is queued already: the heap tuple is returned
++			 * through whichever is nearest.
++			 */
++			if (SGLT_GET_MULTIENTRY(leafTuple) &&
++				TidSetIsMember(so->returnedTids, &leafTuple->heapPtr))
++			{
++				MemoryContextSwitchTo(oldCxt);
++				return result;
++			}
++
++			heapItem = spgNewHeapItem(so, item->level, leafTuple, leafValue,
++									  recheck, recheckDistances, isnull,
++									  distances);
+ 			spgAddSearchItemToQueue(so, heapItem);
+ 
+ 			MemoryContextSwitchTo(oldCxt);
+ 		}
+ 		else
+ 		{
+-			/* non-ordered scan, so report the item right away */
++			/*
++			 * Non-ordered scan, so report the item right away, unless it's an
++			 * entry of a heap tuple reported already.  (A bitmap needs no
++			 * such check; it ignores duplicate TIDs.)
++			 */
++			if (SGLT_GET_MULTIENTRY(leafTuple) && so->returnedTids &&
++				!TidSetAdd(so->returnedTids, &leafTuple->heapPtr))
++				return result;
++
+ 			Assert(!recheckDistances);
+ 			storeRes(so, &leafTuple->heapPtr, leafValue, isnull,
+ 					 leafTuple, recheck, false, NULL);
+@@ -835,6 +877,19 @@ redirect:
+ 		{
+ 			/* We store heap items in the queue only in case of ordered search */
+ 			Assert(so->numberOfNonNullOrderBys > 0);
++
++			/*
++			 * If it's an entry of a multi-entry heap tuple, the heap tuple
++			 * may have been returned already, through a nearer entry.
++			 */
++			if (item->multiEntry &&
++				!TidSetAdd(so->returnedTids, &item->heapPtr))
++			{
++				spgFreeSearchItem(so, item);
++				MemoryContextReset(so->tempCxt);
++				continue;
++			}
++
+ 			storeRes(so, &item->heapPtr, item->value, item->isNull,
+ 					 item->leafTuple, item->recheck,
+ 					 item->recheckDistances, item->distances);
+@@ -1034,6 +1089,10 @@ spggettuple(IndexScanDesc scan, ScanDirection dir)
+ 	/* Copy want_itup to *so so we don't need to pass it around separately */
+ 	so->want_itup = scan->xs_want_itup;
+ 
++	/* resetSpGistScanOpaque frees this, when it resets traversalCxt */
++	if (so->state.multiEntry && so->returnedTids == NULL)
++		so->returnedTids = TidSetCreate(so->traversalCxt);
++
+ 	for (;;)
+ 	{
+ 		if (so->iPtr < so->nPtrs)
+@@ -1089,8 +1148,11 @@ spgcanreturn(Relation index, int attno)
+ 	if (attno > 1)
+ 		return true;
+ 
+-	/* We can do it if the opclass config function says so */
++	/*
++	 * We can do it if the opclass config function says so, and the column
++	 * holds the indexed values, rather than entries made by extractValue
++	 */
+ 	cache = spgGetCache(index);
+ 
+-	return cache->config.canReturnData;
++	return cache->config.canReturnData && !cache->multiEntry;
+ }
+diff --git a/src/backend/access/spgist/spgutils.c b/src/backend/access/spgist/spgutils.c
+index 95fea74e296..7fa6b89af5f 100644
+--- a/src/backend/access/spgist/spgutils.c
++++ b/src/backend/access/spgist/spgutils.c
+@@ -243,12 +243,16 @@ spgGetCache(Relation index)
+ 		/* Get the information we need about each relevant datatype */
+ 		fillTypeDesc(&cache->attType, atttype);
+ 
++		cache->multiEntry =
++			OidIsValid(index_getprocid(index, 1, SPGIST_EXTRACTVALUE_PROC));
++
+ 		if (cache->config.leafType != atttype)
+ 		{
+-			if (!OidIsValid(index_getprocid(index, 1, SPGIST_COMPRESS_PROC)))
++			if (!OidIsValid(index_getprocid(index, 1, SPGIST_COMPRESS_PROC)) &&
++				!cache->multiEntry)
+ 				ereport(ERROR,
+ 						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+-						 errmsg("compress method must be defined when leaf type is different from input type")));
++						 errmsg("compress or extractValue method must be defined when leaf type is different from input type")));
+ 
+ 			fillTypeDesc(&cache->attLeafType, cache->config.leafType);
+ 		}
+@@ -359,6 +363,7 @@ initSpGistState(SpGistState *state, Relation index)
+ 	state->attLeafType = cache->attLeafType;
+ 	state->attPrefixType = cache->attPrefixType;
+ 	state->attLabelType = cache->attLabelType;
++	state->multiEntry = cache->multiEntry;
+ 
+ 	/* Ensure we have a valid descriptor for leaf tuples */
+ 	state->leafTupDesc = getSpGistTupleDesc(state->index, &state->attLeafType);
+@@ -1366,3 +1371,38 @@ spgproperty(Oid index_oid, int attno,
+ 
+ 	return true;
+ }
++
++/*
++ * Return the entries to index for the value 'value' of the key column, and
++ * set *nentries.  That's the value itself, unless the opclass has an
++ * extractValue method and the value is not NULL: then it's the entries that
++ * extractValue splits the value into.
++ */
++Datum *
++spgExtractEntries(SpGistState *state, Datum value, bool isnull,
++				  int *nentries)
++{
++	Datum	   *entries;
++	int32		n = 0;
++
++	if (!state->multiEntry || isnull)
++	{
++		entries = palloc_object(Datum);
++		entries[0] = value;
++		*nentries = 1;
++		return entries;
++	}
++
++	entries = (Datum *)
++		DatumGetPointer(FunctionCall2Coll(index_getprocinfo(state->index, 1,
++															SPGIST_EXTRACTVALUE_PROC),
++										  state->index->rd_indcollation[0],
++										  value,
++										  PointerGetDatum(&n)));
++	if (n <= 0)
++		elog(ERROR, "extractValue function of index \"%s\" returned no entries",
++			 RelationGetRelationName(state->index));
++	*nentries = n;
++
++	return entries;
++}
+diff --git a/src/backend/access/spgist/spgvalidate.c b/src/backend/access/spgist/spgvalidate.c
+index e9964fab4f4..03e9a84a11d 100644
+--- a/src/backend/access/spgist/spgvalidate.c
++++ b/src/backend/access/spgist/spgvalidate.c
+@@ -175,6 +175,11 @@ spgvalidate(Oid opclassoid)
+ 			case SPGIST_OPTIONS_PROC:
+ 				ok = check_amoptsproc_signature(procform->amproc);
+ 				break;
++			case SPGIST_EXTRACTVALUE_PROC:
++				ok = check_amproc_signature(procform->amproc, INTERNALOID, false,
++											2, 2, procform->amproclefttype,
++											INTERNALOID);
++				break;
+ 			default:
+ 				ereport(INFO,
+ 						(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+@@ -287,8 +292,12 @@ spgvalidate(Oid opclassoid)
+ 		{
+ 			if ((thisgroup->functionset & (((uint64) 1) << i)) != 0)
+ 				continue;		/* got it */
+-			if (i == SPGIST_OPTIONS_PROC)
++			if (i == SPGIST_OPTIONS_PROC ||
++				i == SPGIST_EXTRACTVALUE_PROC)
+ 				continue;		/* optional method */
++			if (i == SPGIST_COMPRESS_PROC &&
++				(thisgroup->functionset & (((uint64) 1) << SPGIST_EXTRACTVALUE_PROC)) != 0)
++				continue;		/* extractValue can make leaf-type entries */
+ 			ereport(INFO,
+ 					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+ 					 errmsg("operator family \"%s\" of access method %s is missing support function %d for type %s",
+@@ -298,6 +307,23 @@ spgvalidate(Oid opclassoid)
+ 		}
+ 	}
+ 
++	/*
++	 * A multi-entry column holds the entries, from which the indexed value
++	 * can't be returned.  (Testing for CONFIG_PROC ensures that configOut was
++	 * filled in.)
++	 */
++	if (opclassgroup &&
++		(opclassgroup->functionset & (((uint64) 1) << SPGIST_EXTRACTVALUE_PROC)) &&
++		(opclassgroup->functionset & (((uint64) 1) << SPGIST_CONFIG_PROC)) &&
++		configOut.canReturnData)
++	{
++		ereport(INFO,
++				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
++				 errmsg("operator class \"%s\" of access method %s with extractValue cannot return data in an index-only scan",
++						opclassname, "spgist")));
++		result = false;
++	}
++
+ 	/* Check that the originally-named opclass is supported */
+ 	/* (if group is there, we already checked it adequately above) */
+ 	if (!opclassgroup)
+@@ -367,6 +393,7 @@ spgadjustmembers(Oid opfamilyoid,
+ 				break;
+ 			case SPGIST_COMPRESS_PROC:
+ 			case SPGIST_OPTIONS_PROC:
++			case SPGIST_EXTRACTVALUE_PROC:
+ 				/* Optional, so force it to be a soft family dependency */
+ 				op->ref_is_hard = false;
+ 				op->ref_is_family = true;
+diff --git a/src/include/access/spgist.h b/src/include/access/spgist.h
+index cbe9b347d8f..079883d5f46 100644
+--- a/src/include/access/spgist.h
++++ b/src/include/access/spgist.h
+@@ -27,8 +27,9 @@
+ #define SPGIST_LEAF_CONSISTENT_PROC		5
+ #define SPGIST_COMPRESS_PROC			6
+ #define SPGIST_OPTIONS_PROC				7
++#define SPGIST_EXTRACTVALUE_PROC		8
+ #define SPGISTNRequiredProc				5
+-#define SPGISTNProc						7
++#define SPGISTNProc						8
+ 
+ /*
+  * Argument structs for spg_config method
+diff --git a/src/include/access/spgist_private.h b/src/include/access/spgist_private.h
+index cb43a278f46..d35a9df0752 100644
+--- a/src/include/access/spgist_private.h
++++ b/src/include/access/spgist_private.h
+@@ -16,6 +16,7 @@
+ 
+ #include "access/itup.h"
+ #include "access/spgist.h"
++#include "access/tidset.h"
+ #include "catalog/pg_am_d.h"
+ #include "nodes/tidbitmap.h"
+ #include "storage/buf.h"
+@@ -159,6 +160,7 @@ typedef struct SpGistState
+ 
+ 	TransactionId redirectXid;	/* XID to use when creating a redirect tuple */
+ 	bool		isBuild;		/* true if doing index build */
++	bool		multiEntry;		/* opclass has an extractValue method */
+ } SpGistState;
+ 
+ /* Item to be re-examined later during a search */
+@@ -175,6 +177,7 @@ typedef struct SpGistSearchItem
+ 	bool		isLeaf;			/* SearchItem is heap item */
+ 	bool		recheck;		/* qual recheck is needed */
+ 	bool		recheckDistances;	/* distance recheck is needed */
++	bool		multiEntry;		/* leaf tuple has the multi-entry flag */
+ 
+ 	/* array with numberOfOrderBys entries */
+ 	double		distances[FLEXIBLE_ARRAY_MEMBER];
+@@ -193,6 +196,12 @@ typedef struct SpGistScanOpaqueData
+ 	MemoryContext tempCxt;		/* short-lived memory context */
+ 	MemoryContext traversalCxt; /* single scan lifetime memory context */
+ 
++	/*
++	 * Heap TIDs of multi-entry leaf tuples returned so far by spggettuple, so
++	 * that each is returned only once.  NULL if not needed.
++	 */
++	TidSet	   *returnedTids;
++
+ 	/* Control flags showing whether to search nulls and/or non-nulls */
+ 	bool		searchNulls;	/* scan matches (all) null entries */
+ 	bool		searchNonNulls; /* scan matches (some) non-null entries */
+@@ -200,6 +209,7 @@ typedef struct SpGistScanOpaqueData
+ 	/* Index quals to be passed to opclass (null-related quals removed) */
+ 	int			numberOfKeys;	/* number of index qualifier conditions */
+ 	ScanKey		keyData;		/* array of index qualifier descriptors */
++	bool		recheckAll;		/* some quals were left out of keyData */
+ 	int			numberOfOrderBys;	/* number of ordering operators */
+ 	int			numberOfNonNullOrderBys;	/* number of ordering operators
+ 											 * with non-NULL arguments */
+@@ -256,6 +266,7 @@ typedef struct SpGistCache
+ 	SpGistTypeDesc attLeafType; /* type of leaf-tuple values */
+ 	SpGistTypeDesc attPrefixType;	/* type of inner-tuple prefix values */
+ 	SpGistTypeDesc attLabelType;	/* type of node label values */
++	bool		multiEntry;		/* opclass has an extractValue method */
+ 
+ 	SpGistLUPCache lastUsedPages;	/* local storage of last-used info */
+ } SpGistCache;
+@@ -368,7 +379,8 @@ typedef SpGistNodeTupleData *SpGistNodeTuple;
+  * considerations.
+  *
+  * t_info holds the nextOffset field (14 bits wide, enough for supported
+- * page sizes) plus the has-nulls-bitmap flag bit; another flag bit is free.
++ * page sizes) plus the has-nulls-bitmap flag bit (0x8000) and the
++ * multi-entry flag bit (0x4000), described below.
+  *
+  * Normally, nextOffset links to the next tuple belonging to the same parent
+  * node (which must be on the same page), or it's 0 if there is no next tuple.
+@@ -396,12 +408,23 @@ typedef struct SpGistLeafTupleData
+ 	((spgLeafTuple)->t_info & 0x3FFF)
+ #define SGLT_GET_HASNULLMASK(spgLeafTuple) \
+ 	(((spgLeafTuple)->t_info & 0x8000) ? true : false)
++/*
++ * If the opclass has an extractValue method, each heap tuple gets one leaf
++ * tuple per entry that extractValue returns for it.  The leaf tuples of a
++ * heap tuple that got more than one entry have the multi-entry flag, so that
++ * scans know to return that heap TID only once.
++ */
++#define SGLT_GET_MULTIENTRY(spgLeafTuple) \
++	(((spgLeafTuple)->t_info & 0x4000) ? true : false)
+ #define SGLT_SET_NEXTOFFSET(spgLeafTuple, offsetNumber) \
+ 	((spgLeafTuple)->t_info = \
+ 	 ((spgLeafTuple)->t_info & 0xC000) | ((offsetNumber) & 0x3FFF))
+ #define SGLT_SET_HASNULLMASK(spgLeafTuple, hasnulls) \
+ 	((spgLeafTuple)->t_info = \
+ 	 ((spgLeafTuple)->t_info & 0x7FFF) | ((hasnulls) ? 0x8000 : 0))
++#define SGLT_SET_MULTIENTRY(spgLeafTuple, multientry) \
++	((spgLeafTuple)->t_info = \
++	 ((spgLeafTuple)->t_info & 0xBFFF) | ((multientry) ? 0x4000 : 0))
+ 
+ #define SGLTHDRSZ(hasnulls) \
+ 	((hasnulls) ? MAXALIGN(sizeof(SpGistLeafTupleData) + \
+@@ -530,6 +553,8 @@ extern OffsetNumber SpGistPageAddNewItem(SpGistState *state, Page page,
+ extern bool spgproperty(Oid index_oid, int attno,
+ 						IndexAMProperty prop, const char *propname,
+ 						bool *res, bool *isnull);
++extern Datum *spgExtractEntries(SpGistState *state, Datum value, bool isnull,
++								int *nentries);
+ 
+ /* spgdoinsert.c */
+ extern void spgUpdateNodeLink(SpGistInnerTuple tup, int nodeN,
+@@ -539,7 +564,8 @@ extern void spgPageIndexMultiDelete(SpGistState *state, Page page,
+ 									int firststate, int reststate,
+ 									BlockNumber blkno, OffsetNumber offnum);
+ extern bool spgdoinsert(Relation index, SpGistState *state,
+-						ItemPointer heapPtr, Datum *datums, bool *isnulls);
++						ItemPointer heapPtr, const Datum *datums, const bool *isnulls,
++						bool multiEntry);
+ 
+ /* spgproc.c */
+ extern double *spg_key_orderbys_distances(Datum key, bool isLeaf,

@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Schoemans <maxime.schoemans@proton.me>
+Date: Mon, 28 Dec 2026 02:53:12 +0100
+Subject: [PATCH 4/5] mest: Let the GiST and SP-GiST code run outside of core
+
+For the mest extension only, which carries renamed copies of these files
+(see tools/sync-from-postgres.py there).  Two things in core insist on the
+access method being GiST or SP-GiST itself: the lookup of the sort support
+functions for GiST's sorted build, and an assertion in SpGistGetFillFactor.
+And an extension can't count on tuplesort_putindextuple(), so have
+gistbuild.c do the same with what tuplesort.h exports.
+
+Minor releases before 18.4 lack GetXLogInsertEndRecPtr(), so fall back to
+what they use.
+---
+ src/backend/access/gist/gistbuild.c | 70 ++++++++++++++++++++++++++---
+ src/backend/access/gist/gistutil.c  |  5 +++
+ src/include/access/spgist_private.h |  3 +-
+ 3 files changed, 70 insertions(+), 8 deletions(-)
+
+diff --git a/src/backend/access/gist/gistbuild.c b/src/backend/access/gist/gistbuild.c
+index 50e94645399..7f16b95a9f1 100644
+--- a/src/backend/access/gist/gistbuild.c
++++ b/src/backend/access/gist/gistbuild.c
+@@ -38,6 +38,8 @@
+ #include "access/gist_private.h"
+ #include "access/tableam.h"
+ #include "access/xloginsert.h"
++#include "catalog/pg_am.h"
++#include "catalog/pg_class.h"
+ #include "miscadmin.h"
+ #include "nodes/execnodes.h"
+ #include "optimizer/optimizer.h"
+@@ -130,6 +132,9 @@ typedef struct GistSortedBuildLevelState
+ 
+ /* prototypes for private functions */
+ 
++static Tuplesortstate *gistBeginSort(Relation heap, Relation index);
++static void gistPutSortTuple(Tuplesortstate *state, Relation index,
++							 IndexTuple tuple);
+ static void gistSortedBuildCallback(Relation index, ItemPointer tid,
+ 									Datum *values, bool *isnull,
+ 									bool tupleIsAlive, void *state);
+@@ -264,11 +269,7 @@ gistbuild(Relation heap, Relation index, IndexInfo *indexInfo)
+ 		/*
+ 		 * Sort all data, build the index from bottom up.
+ 		 */
+-		buildstate.sortstate = tuplesort_begin_index_gist(heap,
+-														  index,
+-														  maintenance_work_mem,
+-														  NULL,
+-														  TUPLESORT_NONE);
++		buildstate.sortstate = gistBeginSort(heap, index);
+ 
+ 		/* Scan the table, adding all tuples to the tuplesort */
+ 		reltuples = table_index_build_scan(heap, index, indexInfo, true, true,
+@@ -359,6 +360,63 @@ gistbuild(Relation heap, Relation index, IndexInfo *indexInfo)
+  *-------------------------------------------------------------------------
+  */
+ 
++/*
++ * Begin the sort of a sorted build.
++ *
++ * tuplesort_begin_index_gist() looks up the sort support functions with
++ * PrepareSortSupportFromGistIndexRel(), which insists on the access method
++ * being GiST itself.  All it needs apart from that are the operator families
++ * and the tuple descriptor of the index, so give it a copy of the relcache
++ * entry that claims to be a GiST index.  The sort refers to the copy until it
++ * ends.
++ */
++static Tuplesortstate *
++gistBeginSort(Relation heap, Relation index)
++{
++	Relation	gistindex = palloc_object(RelationData);
++
++	*gistindex = *index;
++	gistindex->rd_rel = palloc0_object(FormData_pg_class);
++	memcpy(gistindex->rd_rel, index->rd_rel, CLASS_TUPLE_SIZE);
++	gistindex->rd_rel->relam = GIST_AM_OID;
++
++	return tuplesort_begin_index_gist(heap, gistindex, maintenance_work_mem,
++									  NULL, TUPLESORT_NONE);
++}
++
++/*
++ * Add a copy of an index tuple to the sort of a sorted build.
++ *
++ * This is tuplesort_putindextuple(), which PostgreSQL doesn't have yet.
++ */
++static void
++gistPutSortTuple(Tuplesortstate *state, Relation index, IndexTuple tuple)
++{
++	TuplesortPublic *base = TuplesortstateGetPublic(state);
++	MemoryContext oldcontext = MemoryContextSwitchTo(base->tuplecontext);
++	SortTuple	stup;
++	Size		tuplen;
++
++	tuple = CopyIndexTuple(tuple);
++	MemoryContextSwitchTo(oldcontext);
++
++	stup.tuple = tuple;
++	/* set up first-column key value */
++	stup.datum1 = index_getattr(tuple, 1, RelationGetDescr(index),
++								&stup.isnull1);
++
++	/* GetMemoryChunkSpace is not supported for bump contexts */
++	if (TupleSortUseBumpTupleCxt(base->sortopt))
++		tuplen = MAXALIGN(IndexTupleSize(tuple));
++	else
++		tuplen = GetMemoryChunkSpace(tuple);
++
++	tuplesort_puttuple_common(state, &stup,
++							  base->sortKeys &&
++							  base->sortKeys->abbrev_converter &&
++							  !stup.isnull1, tuplen);
++}
++
+ /*
+  * Per-tuple callback for table_index_build_scan.
+  */
+@@ -381,7 +439,7 @@ gistSortedBuildCallback(Relation index,
+ 	itups = gistFormLeafTuples(buildstate->giststate, index,
+ 							   values, isnull, tid, &nitups);
+ 	for (int i = 0; i < nitups; i++)
+-		tuplesort_putindextuple(buildstate->sortstate, itups[i]);
++		gistPutSortTuple(buildstate->sortstate, index, itups[i]);
+ 
+ 	MemoryContextSwitchTo(oldCtx);
+ 	MemoryContextReset(buildstate->giststate->tempCxt);
+diff --git a/src/backend/access/gist/gistutil.c b/src/backend/access/gist/gistutil.c
+index 22904610ef7..b80319db76d 100644
+--- a/src/backend/access/gist/gistutil.c
++++ b/src/backend/access/gist/gistutil.c
+@@ -27,6 +27,11 @@
+ #include "utils/snapmgr.h"
+ #include "utils/syscache.h"
+ 
++/* 18.4 added this for gistGetFakeLSN(), which used this other one before */
++#if PG_VERSION_NUM < 180004
++#define GetXLogInsertEndRecPtr() GetXLogInsertRecPtr()
++#endif
++
+ /*
+  * Write itup vector to page, has no control of free space.
+  */
+diff --git a/src/include/access/spgist_private.h b/src/include/access/spgist_private.h
+index d35a9df0752..febb3e18b65 100644
+--- a/src/include/access/spgist_private.h
++++ b/src/include/access/spgist_private.h
+@@ -31,8 +31,7 @@ typedef struct SpGistOptions
+ } SpGistOptions;
+ 
+ #define SpGistGetFillFactor(relation) \
+-	(AssertMacro(relation->rd_rel->relkind == RELKIND_INDEX && \
+-				 relation->rd_rel->relam == SPGIST_AM_OID), \
++	(AssertMacro(relation->rd_rel->relkind == RELKIND_INDEX), \
+ 	 (relation)->rd_options ? \
+ 	 ((SpGistOptions *) (relation)->rd_options)->fillfactor : \
+ 	 SPGIST_DEFAULT_FILLFACTOR)

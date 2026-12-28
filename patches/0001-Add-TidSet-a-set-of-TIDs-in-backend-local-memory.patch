@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Maxime Schoemans <maxime.schoemans@enterprisedb.com>
+Date: Wed, 16 Dec 2026 19:55:45 +0100
+Subject: [PATCH 1/5] Add TidSet, a set of TIDs in backend-local memory
+
+An index scan that can find several index entries for the same heap
+tuple has to remember which heap tuples it has returned, to return each
+of them only once.  Multi-entry GiST and SP-GiST indexes, added in
+upcoming commits, are the first such case.
+
+TidSet adds and looks up TIDs one at a time, in any order.  TidStore
+can't do that: it is filled a whole block at a time, for VACUUM.  The
+set is a radix tree whose key is the block number, in the low bits, and
+the offset number divided by 64, and whose value is a bitmap of the 64
+offsets that share the key.  A set of TIDs that are close together takes
+about a bit per TID, and a scattered one around ten bytes per TID.
+---
+ src/backend/access/common/tidset.c | 120 +++++++++++++++++++++++++++++
+ src/include/access/tidset.h        |  26 +++++++
+ 2 files changed, 146 insertions(+)
+ create mode 100644 src/backend/access/common/tidset.c
+ create mode 100644 src/include/access/tidset.h
+
+diff --git a/src/backend/access/common/tidset.c b/src/backend/access/common/tidset.c
+new file mode 100644
+index 00000000000..99e6b164de8
+--- /dev/null
++++ b/src/backend/access/common/tidset.c
+@@ -0,0 +1,120 @@
++/*-------------------------------------------------------------------------
++ *
++ * tidset.c
++ *	  A set of TIDs (ItemPointerData) in backend-local memory.
++ *
++ * TIDs are added and looked up one at a time, in any order.  Index scans use
++ * this to return each heap tuple only once from an index that can hold
++ * several entries for the same heap tuple (multi-entry GiST and SP-GiST
++ * indexes).  TidStore, in contrast, is filled a whole block at a time, as
++ * VACUUM needs.
++ *
++ * The set is a radix tree.  The key is the block number in the low 32 bits,
++ * with the offset number divided by 64 above it; the value is a bitmap of the
++ * 64 offsets that share the key.  A dense set therefore costs about one bit
++ * per TID.  Putting the block number in the low bits gives TIDs on nearby
++ * blocks nearby keys, so a sparse set still shares the radix tree's inner
++ * nodes.
++ *
++ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
++ * Portions Copyright (c) 1994, Regents of the University of California
++ *
++ * IDENTIFICATION
++ *	  src/backend/access/common/tidset.c
++ *
++ *-------------------------------------------------------------------------
++ */
++#include "postgres.h"
++
++#include "access/tidset.h"
++#include "utils/memutils.h"
++
++#define RT_PREFIX tidset_rt
++#define RT_SCOPE static inline
++#define RT_DECLARE
++#define RT_DEFINE
++#define RT_VALUE_TYPE uint64
++#include "lib/radixtree.h"
++
++struct TidSet
++{
++	MemoryContext context;		/* holds the radix tree, and nothing else */
++	tidset_rt_radix_tree *tree;
++};
++
++static inline uint64
++tidset_key(ItemPointer tid)
++{
++	return ((uint64) (ItemPointerGetOffsetNumber(tid) / 64) << 32) |
++		ItemPointerGetBlockNumber(tid);
++}
++
++static inline uint64
++tidset_bit(ItemPointer tid)
++{
++	return UINT64CONST(1) << (ItemPointerGetOffsetNumber(tid) % 64);
++}
++
++/*
++ * Create an empty set, in a new child context of 'parent'.
++ */
++TidSet *
++TidSetCreate(MemoryContext parent)
++{
++	TidSet	   *ts = MemoryContextAlloc(parent, sizeof(TidSet));
++
++	ts->context = AllocSetContextCreate(parent, "TID set",
++										ALLOCSET_SMALL_SIZES);
++	ts->tree = tidset_rt_create(ts->context);
++
++	return ts;
++}
++
++void
++TidSetFree(TidSet *ts)
++{
++	MemoryContextDelete(ts->context);
++	pfree(ts);
++}
++
++/*
++ * Add 'tid' to the set.  Returns true if it was added, false if it was
++ * already there.
++ */
++bool
++TidSetAdd(TidSet *ts, ItemPointer tid)
++{
++	uint64		key = tidset_key(tid);
++	uint64		bit = tidset_bit(tid);
++	uint64	   *bits;
++
++	bits = tidset_rt_find(ts->tree, key);
++	if (bits == NULL)
++	{
++		tidset_rt_set(ts->tree, key, &bit);
++		return true;
++	}
++	if (*bits & bit)
++		return false;
++
++	/* The tree is backend-local, so the value can be updated in place */
++	*bits |= bit;
++	return true;
++}
++
++bool
++TidSetIsMember(TidSet *ts, ItemPointer tid)
++{
++	uint64	   *bits = tidset_rt_find(ts->tree, tidset_key(tid));
++
++	return bits != NULL && (*bits & tidset_bit(tid)) != 0;
++}
++
++/*
++ * Memory allocated for the set, in bytes.
++ */
++size_t
++TidSetMemoryUsage(TidSet *ts)
++{
++	return MemoryContextMemAllocated(ts->context, true);
++}
+diff --git a/src/include/access/tidset.h b/src/include/access/tidset.h
+new file mode 100644
+index 00000000000..dfaddedd90e
+--- /dev/null
++++ b/src/include/access/tidset.h
+@@ -0,0 +1,26 @@
++/*-------------------------------------------------------------------------
++ *
++ * tidset.h
++ *	  A set of TIDs (ItemPointerData) in backend-local memory.
++ *
++ * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
++ * Portions Copyright (c) 1994, Regents of the University of California
++ *
++ * src/include/access/tidset.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef TIDSET_H
++#define TIDSET_H
++
++#include "storage/itemptr.h"
++
++typedef struct TidSet TidSet;
++
++extern TidSet *TidSetCreate(MemoryContext parent);
++extern void TidSetFree(TidSet *ts);
++extern bool TidSetAdd(TidSet *ts, ItemPointer tid);
++extern bool TidSetIsMember(TidSet *ts, ItemPointer tid);
++extern size_t TidSetMemoryUsage(TidSet *ts);
++
++#endif							/* TIDSET_H */
