@@ -10,6 +10,8 @@ OBJS          = $(patsubst %.c,%.o,$(wildcard src/*.c src/**/*.c)) # object file
 TESTS         = $(wildcard sql/*.sql) # use sql/*.sql as testfiles
 REGRESS       = $(sort $(patsubst sql/%.sql,%,$(TESTS))) # test names
 
+PG_CPPFLAGS   = -I$(srcdir)/src/common
+
 LDFLAGS_SL   += $(filter -lm, $(LIBS))
 
 PG_CONFIG = pg_config

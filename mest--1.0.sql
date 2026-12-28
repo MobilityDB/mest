@@ -30,13 +30,8 @@ RETURNS bool
 AS 'MODULE_PATHNAME'
 LANGUAGE C IMMUTABLE STRICT;
 
-CREATE FUNCTION multirange_mgist_compress(internal)
-RETURNS bool
-AS 'MODULE_PATHNAME'
-LANGUAGE C IMMUTABLE STRICT;
-
-CREATE FUNCTION multirange_mest_extract(internal, internal, internal)
-RETURNS bool
+CREATE FUNCTION multirange_mest_extract(anymultirange, internal)
+RETURNS internal
 AS 'MODULE_PATHNAME'
 LANGUAGE C IMMUTABLE STRICT;
 
@@ -90,13 +85,12 @@ DEFAULT FOR TYPE anymultirange USING mgist AS
     -- Functions
     FUNCTION    1   multirange_mgist_consistent(internal, anymultirange, smallint, oid, internal),
     FUNCTION    2   range_gist_union(internal, internal),
-    FUNCTION    3   multirange_mgist_compress(internal),
     FUNCTION    5   range_gist_penalty(internal, internal, internal),
     FUNCTION    6   range_gist_picksplit(internal, internal),
     FUNCTION    7   range_gist_same(anyrange, anyrange, internal),
     FUNCTION    10  multirange_mest_options(internal),
-    FUNCTION    13  multirange_mest_extract(internal, internal, internal);
-    -- FUNCTION    13  multirange_mgist_extract_query(internal, internal, internal);
+    FUNCTION    11  range_sortsupport(internal),
+    FUNCTION    13  multirange_mest_extract(anymultirange, internal);
 
 /******************************************************************************
  * Multi-Entry Quad-Tree for multirange types using MSPGiST
@@ -105,19 +99,15 @@ DEFAULT FOR TYPE anymultirange USING mgist AS
 -- Functions
 
 CREATE FUNCTION mspg_multirange_config(internal, internal)
-  RETURNS internal
-  AS 'MODULE_PATHNAME'
-  LANGUAGE C IMMUTABLE STRICT;
-CREATE FUNCTION mspg_multirange_compress(internal)
-  RETURNS internal
+  RETURNS void
   AS 'MODULE_PATHNAME'
   LANGUAGE C IMMUTABLE STRICT;
 CREATE FUNCTION mspg_multirange_quad_inner_consistent(internal, internal)
-  RETURNS internal
+  RETURNS void
   AS 'MODULE_PATHNAME'
   LANGUAGE C IMMUTABLE STRICT;
 CREATE FUNCTION mspg_multirange_quad_leaf_consistent(internal, internal)
-  RETURNS internal
+  RETURNS bool
   AS 'MODULE_PATHNAME'
   LANGUAGE C IMMUTABLE STRICT;
 
@@ -152,9 +142,8 @@ DEFAULT FOR TYPE anymultirange USING mspgist AS
     FUNCTION  3  spg_range_quad_picksplit(internal, internal),
     FUNCTION  4  mspg_multirange_quad_inner_consistent(internal, internal),
     FUNCTION  5  mspg_multirange_quad_leaf_consistent(internal, internal),
-    FUNCTION  6  mspg_multirange_compress(internal),
     FUNCTION  7  multirange_mest_options(internal),
-    FUNCTION  8  multirange_mest_extract(internal, internal, internal);
+    FUNCTION  8  multirange_mest_extract(anymultirange, internal);
 
 /******************************************************************************
  * Multi-Entry R-Tree for path type using MGiST
@@ -266,15 +255,10 @@ RETURNS internal
 AS 'MODULE_PATHNAME'
 LANGUAGE C;
 
-CREATE FUNCTION mgist_path_compress(internal)
+CREATE FUNCTION mest_path_extract(path, internal)
 RETURNS internal
 AS 'MODULE_PATHNAME'
-LANGUAGE C;
-
-CREATE FUNCTION mest_path_extract(internal, internal, internal)
-RETURNS internal
-AS 'MODULE_PATHNAME'
-LANGUAGE C;
+LANGUAGE C IMMUTABLE STRICT;
 
 CREATE FUNCTION mest_path_options(internal)
   RETURNS void
@@ -322,12 +306,11 @@ DEFAULT FOR TYPE path USING mgist AS
     -- Functions
     FUNCTION    1   gist_path_consistent(internal, path, smallint, oid, internal),
     FUNCTION    2   gist_box_union(internal, internal),
-    FUNCTION    3   mgist_path_compress(internal),
     FUNCTION    5   gist_box_penalty(internal, internal, internal),
     FUNCTION    6   gist_box_picksplit(internal, internal),
     FUNCTION    7   gist_box_same(box, box, internal),
     FUNCTION    10  mest_path_options(internal),
-    FUNCTION    13  mest_path_extract(internal, internal, internal);
+    FUNCTION    13  mest_path_extract(path, internal);
 
 /******************************************************************************
  * Multi-Entry Quad-Tree for path types using MSPGiST
@@ -336,19 +319,15 @@ DEFAULT FOR TYPE path USING mgist AS
 -- Functions
 
 CREATE FUNCTION mspg_path_quad_config(internal, internal)
-  RETURNS internal
-  AS 'MODULE_PATHNAME'
-  LANGUAGE C IMMUTABLE STRICT;
-CREATE FUNCTION mspg_path_compress(internal)
-  RETURNS internal
+  RETURNS void
   AS 'MODULE_PATHNAME'
   LANGUAGE C IMMUTABLE STRICT;
 CREATE FUNCTION mspg_path_quad_inner_consistent(internal, internal)
-  RETURNS internal
+  RETURNS void
   AS 'MODULE_PATHNAME'
   LANGUAGE C IMMUTABLE STRICT;
 CREATE FUNCTION mspg_path_quad_leaf_consistent(internal, internal)
-  RETURNS internal
+  RETURNS bool
   AS 'MODULE_PATHNAME'
   LANGUAGE C IMMUTABLE STRICT;
 
@@ -374,8 +353,7 @@ DEFAULT FOR TYPE path USING mspgist AS
     FUNCTION    3   spg_box_quad_picksplit(internal, internal),
     FUNCTION    4   mspg_path_quad_inner_consistent(internal, internal),
     FUNCTION    5   mspg_path_quad_leaf_consistent(internal, internal),
-    FUNCTION    6   mspg_path_compress(internal),
     FUNCTION    7   mest_path_options(internal),
-    FUNCTION    8   mest_path_extract(internal, internal, internal);
+    FUNCTION    8   mest_path_extract(path, internal);
 
 /*****************************************************************************/

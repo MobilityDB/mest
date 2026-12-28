@@ -530,19 +530,6 @@ gist_path_compress(PG_FUNCTION_ARGS)
 
 /*****************************************************************************/
 
-PG_FUNCTION_INFO_V1(mgist_path_compress);
-/*
- * GiST compress for path: represent a path by its bounding box
- */
-Datum
-mgist_path_compress(PG_FUNCTION_ARGS)
-{	
-	GISTENTRY  *entry = (GISTENTRY *) PG_GETARG_POINTER(0);
-	PG_RETURN_POINTER(entry);
-}
-
-/*****************************************************************************/
-
 PG_FUNCTION_INFO_V1(gist_path_consistent);
 /*
  * The GiST Consistent method for paths
@@ -686,49 +673,39 @@ mest_path_options(PG_FUNCTION_ARGS)
 
 PG_FUNCTION_INFO_V1(mest_path_extract);
 /*
- * extractValue support function
+ * extractValue support function: the boxes of the pieces of a path
  */
 Datum
 mest_path_extract(PG_FUNCTION_ARGS)
 {
 	PATH	   *path = PG_GETARG_PATH_P(0);
-	int32	   *nkeys = (int32 *) PG_GETARG_POINTER(1);
-	// bool	  **nullFlags = (bool **) PG_GETARG_POINTER(2);
-
-	Datum	   *keys;
-	BOX 	  **boxes;
-	int 		i;
-
-  /* Apply mgist index options if any */
-  if (PG_HAS_OPCLASS_OPTIONS())
-  {
-    MestPathOptions *options = (MestPathOptions *) PG_GET_OPCLASS_OPTIONS();
-    *nkeys = options->max_boxes;
-  }
+	int32	   *nentries = (int32 *) PG_GETARG_POINTER(1);
+	int32		count = MEST_PATH_MAX_BOXES();
+	BOX		  **boxes;
+	Datum	   *entries;
 
 	Assert(path->npts > 0);
 
-	if (*nkeys < 1 || path->npts <= *nkeys)
-		*nkeys = path->npts;
-
 	if (path->npts == 1)
 	{
-		*nkeys = 1;
-		boxes = palloc(sizeof(BOX *));
-		boxes[0] = palloc(sizeof(BOX));
+		count = 1;
+		boxes = palloc_object(BOX *);
+		boxes[0] = palloc_object(BOX);
 		point_set_box(path->p[0], boxes[0]);
-		keys = palloc(sizeof(Datum) * (*nkeys));
-		keys[0] = PointerGetDatum(boxes[0]);
 	}
 	else
 	{
-		boxes = path_split(path, nkeys);
-		keys = palloc(sizeof(Datum) * (*nkeys));
-		for (i = 0; i < *nkeys; ++i)
-			keys[i] = PointerGetDatum(boxes[i]);
+		if (count < 1 || path->npts <= count)
+			count = path->npts;
+		boxes = path_split(path, &count);
 	}
 
-	PG_RETURN_POINTER(keys);
+	entries = palloc_array(Datum, count);
+	for (int i = 0; i < count; i++)
+		entries[i] = BoxPGetDatum(boxes[i]);
+
+	*nentries = count;
+	PG_RETURN_POINTER(entries);
 }
 
 /*****************************************************************************
@@ -751,20 +728,10 @@ mspg_path_quad_config(PG_FUNCTION_ARGS)
   spgConfigOut *cfg = (spgConfigOut *) PG_GETARG_POINTER(1);
   cfg->prefixType = BOXOID;
   cfg->labelType = VOIDOID; /* we don't need node labels */
+  cfg->leafType = BOXOID;
   cfg->canReturnData = false;
   cfg->longValuesOK = false;
   PG_RETURN_VOID();
-}
-
-PG_FUNCTION_INFO_V1(mspg_path_compress);
-/**
- * ME-SP-GiST compress method for path types
- */
-PGDLLEXPORT Datum
-mspg_path_compress(PG_FUNCTION_ARGS)
-{
-  BOX *b = PG_GETARG_BOX_P(0);
-  PG_RETURN_BOX_P(b);
 }
 
 /*****************************************************************************/

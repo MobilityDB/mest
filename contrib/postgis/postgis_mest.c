@@ -59,7 +59,6 @@ geometry_mest_extract(PG_FUNCTION_ARGS)
 {
   GSERIALIZED *gs  = PG_GETARG_GSERIALIZED_P(0);
   int32    *nkeys = (int32 *) PG_GETARG_POINTER(1);
-  // bool   **nullFlags = (bool **) PG_GETARG_POINTER(2);
 
   uint32_t gstype = gserialized_get_type(gs);
   Datum *keys;
